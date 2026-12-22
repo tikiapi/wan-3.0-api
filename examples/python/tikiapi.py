@@ -23,7 +23,7 @@ class TikiError(RuntimeError):
         self.retryable = error.get("retryable", False)
 
 
-def _call(method, path, **kwargs):
+def call(method, path, **kwargs):
     key = os.environ.get("TIKIAPI_KEY")
     if not key:
         sys.exit("Set TIKIAPI_KEY first. Create one at https://tikiapi.com/dashboard/keys (a tk_test_ key is free).")
@@ -35,12 +35,13 @@ def _call(method, path, **kwargs):
         except (ValueError, KeyError):
             response.raise_for_status()
         raise TikiError(error)
-    return response.json()
+    # Subtitles and plain transcripts come as text, everything else as JSON.
+    return response.json() if "json" in response.headers.get("Content-Type", "") else response.text
 
 
 def estimate(**order):
     """What the order would cost, in US dollars. Nothing is made and nothing is charged."""
-    return _call("POST", "/generations/estimate", json=order)["price"]
+    return call("POST", "/generations/estimate", json=order)["price"]
 
 
 def _place(path, body):
@@ -48,7 +49,7 @@ def _place(path, body):
     headers = {"Idempotency-Key": str(uuid.uuid4())}
     for attempt in range(3):
         try:
-            return _call("POST", path, json=body, headers=headers)
+            return call("POST", path, json=body, headers=headers)
         except requests.ConnectionError:
             if attempt == 2:
                 raise
@@ -59,7 +60,7 @@ def wait(generation):
     """Ask every few seconds until the order is finished. With webhooks you don't need this: see webhook.py."""
     while generation["status"] in ("queued", "running"):
         time.sleep(3)
-        generation = _call("GET", f"/generations/{generation['id']}")
+        generation = call("GET", f"/generations/{generation['id']}")
     if generation["status"] != "succeeded":
         raise TikiError(generation["error"] or {"code": generation["status"], "message": "The order was not finished."})
     return generation
@@ -75,17 +76,24 @@ def batch(orders):
     return _place("/generations/batch", {"orders": orders})["data"]
 
 
-def save(generation, name):
-    """Download the first result next to where you run the script. Links are temporary: keep the file, not the link."""
-    output = generation["outputs"][0]
-    kind = output["content_type"].split("/")[-1].replace("jpeg", "jpg")
-    path = Path(f"{name}.{kind}")
-    with requests.get(output["url"], stream=True, timeout=300) as response:
+def download(url, path):
+    """Save a result next to where you run the script. Links are temporary: keep the file, not the link."""
+    with requests.get(url, stream=True, timeout=300) as response:
         response.raise_for_status()
-        with path.open("wb") as file:
+        with Path(path).open("wb") as file:
             for chunk in response.iter_content(1 << 16):
                 file.write(chunk)
     return path
+
+
+def save(generation, name):
+    """Download everything the order made (a music order gives two songs). Returns the files' names."""
+    kinds = {"jpeg": "jpg", "mpeg": "mp3"}
+    names = []
+    for number, output in enumerate(generation["outputs"], 1):
+        kind = output["content_type"].split("/")[-1]
+        names.append(download(output["url"], f"{name}{f'-{number}' if number > 1 else ''}.{kinds.get(kind, kind)}"))
+    return ", ".join(names)
 
 
 def make(name, **order):
